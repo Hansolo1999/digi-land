@@ -1,13 +1,13 @@
 {
   "name": "digital-land",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Digital Land",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
   },
-  "keywords": [],
-  "type": "commonjs",
   "dependencies": {
     "phaser": "^4.3.0",
     "vite": "^8.4.4"
