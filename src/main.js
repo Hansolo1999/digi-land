@@ -1,3 +1,4 @@
+
 import Phaser from 'phaser';
 
 class WorldScene extends Phaser.Scene {
@@ -9,8 +10,6 @@ class WorldScene extends Phaser.Scene {
     this.playerName = 'Player';
     this.selectedPlot = null;
     this.plots = [];
-    this.isPinching = false;
-    this.pinchAnchor = null;
     this.popupUsed = false;
 
     this.map = this.add.graphics();
@@ -101,7 +100,6 @@ class WorldScene extends Phaser.Scene {
       }
     }
 
-    // Exact outer map edges
     this.worldBounds = {
       left: -600,
       right: 1800,
@@ -113,8 +111,14 @@ class WorldScene extends Phaser.Scene {
     camera.centerOn(600, 680);
 
     this.targetZoom = 1;
-    this.targetScrollX = camera.scrollX;
-    this.targetScrollY = camera.scrollY;
+
+    // Camera movement and inertia
+    this.panVelocityX = 0;
+    this.panVelocityY = 0;
+
+    this.gestureMode = 'idle';
+    this.activePointers = new Map();
+    this.pinchData = null;
 
     // HUD camera
     const hudCamera = this.cameras.add(
@@ -138,50 +142,38 @@ class WorldScene extends Phaser.Scene {
       this.clampCamera();
     });
 
-    // Touch controls
+    // Enable two simultaneous touch pointers
     this.input.addPointer(1);
 
-    let pinchDistance = 0;
-    let dragging = false;
-    let previousX = 0;
-    let previousY = 0;
-    let dragStartX = 0;
-    let dragStartY = 0;
-
-    const distanceBetween = (a, b) =>
-      Phaser.Math.Distance.Between(a.x, a.y, b.x, b.y);
-
     const isOnHUD = (x, y) => {
-      const hudObjects = [
+      return [
         title,
         subtitle,
         this.balance,
         this.info
-      ];
-
-      return hudObjects.some(object =>
+      ].some(object =>
         object.getBounds().contains(x, y)
       );
     };
 
+    const getMidpoint = (a, b) => ({
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2
+    });
+
+    const getDistance = (a, b) =>
+      Phaser.Math.Distance.Between(
+        a.x, a.y, b.x, b.y
+      );
+
+    // Start gesture
     this.input.on('pointerdown', pointer => {
-      const first = this.input.pointer1;
-      const second = this.input.pointer2;
-
-      if (first.isDown && second.isDown) {
-        this.isPinching = true;
-        this.pinchAnchor = null;
-        dragging = false;
-        pinchDistance = distanceBetween(first, second);
-        return;
-      }
-
-      if (isOnHUD(pointer.x, pointer.y)) return;
-
       const worldPoint = camera.getWorldPoint(
         pointer.x,
         pointer.y
       );
+
+      if (isOnHUD(pointer.x, pointer.y)) return;
 
       if (
         this.buyPopup.visible &&
@@ -193,149 +185,285 @@ class WorldScene extends Phaser.Scene {
         return;
       }
 
-      dragging = true;
+      this.activePointers.set(pointer, {
+        x: pointer.x,
+        y: pointer.y,
+        startX: pointer.x,
+        startY: pointer.y,
+        lastTime: this.time.now,
+        tapEligible: true
+      });
 
-      previousX = pointer.x;
-      previousY = pointer.y;
+      const pointers = [...this.activePointers.keys()];
 
-      dragStartX = pointer.x;
-      dragStartY = pointer.y;
+      if (pointers.length === 1) {
+        this.gestureMode = 'pan';
+        this.panVelocityX = 0;
+        this.panVelocityY = 0;
+      }
+
+      if (pointers.length === 2) {
+        this.startPinch(pointers[0], pointers[1]);
+      }
     });
 
+    // Move gesture
     this.input.on('pointermove', pointer => {
-      const first = this.input.pointer1;
-      const second = this.input.pointer2;
+      const state = this.activePointers.get(pointer);
 
-      // Pinch zoom
-      if (first.isDown && second.isDown) {
-        this.isPinching = true;
-        dragging = false;
+      if (!state) return;
 
-        const currentDistance = distanceBetween(
-          first,
-          second
-        );
+      const oldX = state.x;
+      const oldY = state.y;
 
-        const centerX = (first.x + second.x) / 2;
-        const centerY = (first.y + second.y) / 2;
+      state.x = pointer.x;
+      state.y = pointer.y;
 
-        if (pinchDistance > 0 && currentDistance > 0) {
-          const worldPoint = camera.getWorldPoint(
-            centerX,
-            centerY
-          );
-
-          const ratio = currentDistance / pinchDistance;
-
-          this.targetZoom = Phaser.Math.Clamp(
-            this.targetZoom * ratio,
-            0.5,
-            12
-          );
-
-          this.pinchAnchor = {
-            worldX: worldPoint.x,
-            worldY: worldPoint.y,
-            screenX: centerX,
-            screenY: centerY
-          };
-        }
-
-        pinchDistance = currentDistance;
+      if (this.gestureMode === 'pinch') {
+        this.updatePinch();
         return;
       }
 
-      if (!dragging || !pointer.isDown || this.isPinching) {
-        return;
+      if (this.gestureMode !== 'pan') return;
+
+      const dx = pointer.x - oldX;
+      const dy = pointer.y - oldY;
+
+      if (
+        Math.abs(pointer.x - state.startX) > 10 ||
+        Math.abs(pointer.y - state.startY) > 10
+      ) {
+        state.tapEligible = false;
       }
 
-      // Independent horizontal and vertical movement
-      const deltaX = pointer.x - previousX;
-      const deltaY = pointer.y - previousY;
+      const zoom = camera.zoom;
 
-      this.targetScrollX -= deltaX / camera.zoom;
-      this.targetScrollY -= deltaY / camera.zoom;
+      camera.scrollX -= dx / zoom;
+      camera.scrollY -= dy / zoom;
 
-      previousX = pointer.x;
-      previousY = pointer.y;
+      const now = this.time.now;
+      const dt = Math.max(1, now - state.lastTime);
+
+      const velocityX = -dx / zoom / dt;
+      const velocityY = -dy / zoom / dt;
+
+      this.panVelocityX =
+        this.panVelocityX * 0.65 +
+        velocityX * 0.35;
+
+      this.panVelocityY =
+        this.panVelocityY * 0.65 +
+        velocityY * 0.35;
+
+      state.lastTime = now;
+
+      this.clampCamera();
     });
 
+    // End gesture
     this.input.on('pointerup', pointer => {
       if (this.popupUsed) {
         this.popupUsed = false;
         return;
       }
 
-      const first = this.input.pointer1;
-      const second = this.input.pointer2;
+      const state = this.activePointers.get(pointer);
 
-      if (!first.isDown || !second.isDown) {
-        pinchDistance = 0;
-        dragging = false;
-        this.isPinching = false;
-        this.pinchAnchor = null;
-      }
+      if (!state) return;
 
-      if (this.isPinching) return;
+      const wasPinching = this.gestureMode === 'pinch';
 
       const moved = Phaser.Math.Distance.Between(
-        dragStartX,
-        dragStartY,
+        state.startX,
+        state.startY,
         pointer.x,
         pointer.y
       );
 
-      if (moved > 10) return;
-      if (isOnHUD(pointer.x, pointer.y)) return;
+      this.activePointers.delete(pointer);
 
-      const worldPoint = camera.getWorldPoint(
-        pointer.x,
-        pointer.y
-      );
+      const remaining = [...this.activePointers.keys()];
 
-      this.selectPlotAt(worldPoint.x, worldPoint.y);
+      if (wasPinching) {
+        this.pinchData = null;
+        this.panVelocityX = 0;
+        this.panVelocityY = 0;
+
+        if (remaining.length === 1) {
+          const remainingState =
+            this.activePointers.get(remaining[0]);
+
+          remainingState.startX = remainingState.x;
+          remainingState.startY = remainingState.y;
+          remainingState.lastTime = this.time.now;
+          remainingState.tapEligible = false;
+
+          this.gestureMode = 'pan';
+        } else {
+          this.gestureMode = 'idle';
+        }
+
+        return;
+      }
+
+      if (remaining.length === 0) {
+        this.gestureMode = 'idle';
+      }
+
+      if (
+        state.tapEligible &&
+        moved <= 10 &&
+        !wasPinching &&
+        !isOnHUD(pointer.x, pointer.y)
+      ) {
+        const point = camera.getWorldPoint(
+          pointer.x,
+          pointer.y
+        );
+
+        this.selectPlotAt(point.x, point.y);
+      }
+    });
+
+    // Cancel gestures if the browser interrupts touch input
+    this.input.on('gameout', () => {
+      this.activePointers.clear();
+      this.gestureMode = 'idle';
+      this.pinchData = null;
+      this.panVelocityX = 0;
+      this.panVelocityY = 0;
     });
   }
 
-  update() {
+  // Begin pinch
+  startPinch(first, second) {
     const camera = this.cameras.main;
+
+    const midpoint = {
+      x: (first.x + second.x) / 2,
+      y: (first.y + second.y) / 2
+    };
+
+    const anchor = camera.getWorldPoint(
+      midpoint.x,
+      midpoint.y
+    );
+
+    this.gestureMode = 'pinch';
+
+    this.panVelocityX = 0;
+    this.panVelocityY = 0;
+
+    for (const state of this.activePointers.values()) {
+      state.tapEligible = false;
+    }
+
+    this.pinchData = {
+      startDistance: Math.max(
+        1,
+        Phaser.Math.Distance.Between(
+          first.x,
+          first.y,
+          second.x,
+          second.y
+        )
+      ),
+
+      startZoom: camera.zoom,
+
+      worldX: anchor.x,
+      worldY: anchor.y
+    };
+  }
+
+  // Update pinch target
+  updatePinch() {
+    const pointers = [...this.activePointers.keys()];
+
+    if (pointers.length !== 2 || !this.pinchData) {
+      return;
+    }
+
+    const [first, second] = pointers;
+
+    const distance = Phaser.Math.Distance.Between(
+      first.x,
+      first.y,
+      second.x,
+      second.y
+    );
+
+    const ratio =
+      distance / this.pinchData.startDistance;
+
+    this.targetZoom = Phaser.Math.Clamp(
+      this.pinchData.startZoom * ratio,
+      0.5,
+      12
+    );
+  }
+
+  update(time, delta) {
+    const camera = this.cameras.main;
+
+    const dt = Math.min(delta, 50);
 
     // Smooth zoom
     camera.zoom = Phaser.Math.Linear(
       camera.zoom,
       this.targetZoom,
-      0.22
+      1 - Math.pow(0.78, dt / 16.67)
     );
 
-    // Preserve the world point under the pinch midpoint
-    if (this.pinchAnchor) {
-      const anchor = this.pinchAnchor;
+    // Keep the original world anchor under the moving midpoint
+    if (
+      this.gestureMode === 'pinch' &&
+      this.pinchData
+    ) {
+      const pointers = [...this.activePointers.keys()];
 
-      const currentWorldPoint = camera.getWorldPoint(
-        anchor.screenX,
-        anchor.screenY
-      );
+      if (pointers.length === 2) {
+        const midpoint = getMidpoint(
+          pointers[0],
+          pointers[1]
+        );
 
-      camera.scrollX +=
-        anchor.worldX - currentWorldPoint.x;
+        const currentWorld = camera.getWorldPoint(
+          midpoint.x,
+          midpoint.y
+        );
 
-      camera.scrollY +=
-        anchor.worldY - currentWorldPoint.y;
+        camera.scrollX +=
+          this.pinchData.worldX - currentWorld.x;
 
-      this.targetScrollX = camera.scrollX;
-      this.targetScrollY = camera.scrollY;
-    } else {
-      camera.scrollX = Phaser.Math.Linear(
-        camera.scrollX,
-        this.targetScrollX,
-        0.28
-      );
+        camera.scrollY +=
+          this.pinchData.worldY - currentWorld.y;
+      }
 
-      camera.scrollY = Phaser.Math.Linear(
-        camera.scrollY,
-        this.targetScrollY,
-        0.28
-      );
+      this.panVelocityX = 0;
+      this.panVelocityY = 0;
+    }
+
+    // Momentum after releasing a drag
+    else if (
+      this.gestureMode === 'idle' &&
+      this.activePointers.size === 0
+    ) {
+      camera.scrollX += this.panVelocityX * dt;
+      camera.scrollY += this.panVelocityY * dt;
+
+      const friction = Math.pow(0.92, dt / 16.67);
+
+      this.panVelocityX *= friction;
+      this.panVelocityY *= friction;
+
+      if (Math.abs(this.panVelocityX) < 0.002) {
+        this.panVelocityX = 0;
+      }
+
+      if (Math.abs(this.panVelocityY) < 0.002) {
+        this.panVelocityY = 0;
+      }
     }
 
     this.clampCamera();
@@ -345,7 +473,6 @@ class WorldScene extends Phaser.Scene {
     const camera = this.cameras.main;
     const bounds = this.worldBounds;
 
-    // Visible world dimensions at current zoom
     const viewWidth = camera.width / camera.zoom;
     const viewHeight = camera.height / camera.zoom;
 
@@ -355,17 +482,18 @@ class WorldScene extends Phaser.Scene {
     let minY = bounds.top;
     let maxY = bounds.bottom - viewHeight;
 
-    // Center horizontally if viewport is wider than the world
     if (maxX < minX) {
       minX = maxX =
         (bounds.left + bounds.right - viewWidth) / 2;
     }
 
-    // Center vertically if viewport is taller than the world
     if (maxY < minY) {
       minY = maxY =
         (bounds.top + bounds.bottom - viewHeight) / 2;
     }
+
+    const oldX = camera.scrollX;
+    const oldY = camera.scrollY;
 
     camera.scrollX = Phaser.Math.Clamp(
       camera.scrollX,
@@ -379,17 +507,14 @@ class WorldScene extends Phaser.Scene {
       maxY
     );
 
-    this.targetScrollX = Phaser.Math.Clamp(
-      this.targetScrollX,
-      minX,
-      maxX
-    );
+    // Stop momentum when hitting an edge
+    if (Math.abs(oldX - camera.scrollX) > 0.01) {
+      this.panVelocityX = 0;
+    }
 
-    this.targetScrollY = Phaser.Math.Clamp(
-      this.targetScrollY,
-      minY,
-      maxY
-    );
+    if (Math.abs(oldY - camera.scrollY) > 0.01) {
+      this.panVelocityY = 0;
+    }
   }
 
   // Accurate plot selection
@@ -530,6 +655,13 @@ class WorldScene extends Phaser.Scene {
       { x: plot.x - 40, y: plot.y }
     ], true);
   }
+}
+
+function getMidpoint(a, b) {
+  return {
+    x: (a.x + b.x) / 2,
+    y: (a.y + b.y) / 2
+  };
 }
 
 new Phaser.Game({
